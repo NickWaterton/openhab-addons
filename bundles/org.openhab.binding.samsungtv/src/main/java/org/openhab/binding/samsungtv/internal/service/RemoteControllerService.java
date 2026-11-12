@@ -19,6 +19,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -70,6 +71,8 @@ public class RemoteControllerService implements SamsungTvService {
     private static final List<String> refreshArt = Arrays.asList(ART_BRIGHTNESS, ART_ORIENTATION);
     private static final List<String> refreshApps = Arrays.asList(SOURCE_APP);
     private static final List<String> art2022 = Arrays.asList(ART_MODE, SET_ART_MODE);
+    // a waking TV can report its mode on the art channel before IP Control and REST report it as on
+    private static final long WAKE_RECHECK_DELAY_MS = 3000;
 
     private String host;
     private boolean upnp;
@@ -80,6 +83,9 @@ public class RemoteControllerService implements SamsungTvService {
     private CompletableFuture<@Nullable Void> powerUpdate = CompletableFuture.completedFuture(null);
     // incremented by stop(), so queued power updates from before it are dropped
     private final AtomicInteger powerGeneration = new AtomicInteger();
+    // incremented by each power update, so a recheck is dropped if a newer update arrived
+    private final AtomicInteger powerUpdateCount = new AtomicInteger();
+    private @Nullable ScheduledFuture<?> powerRecheck;
 
     public boolean artMode = false;
     public boolean justStarted = true;
@@ -163,6 +169,7 @@ public class RemoteControllerService implements SamsungTvService {
     @Override
     public void stop() {
         powerGeneration.incrementAndGet();
+        cancelPowerRecheck();
         try {
             remoteController.close();
         } catch (RemoteControllerException ignore) {
@@ -598,12 +605,39 @@ public class RemoteControllerService implements SamsungTvService {
             powerUpdated(on, artMode);
             return;
         }
+        cancelPowerRecheck();
         int generation = powerGeneration.get();
-        powerUpdate = powerUpdate.thenRunAsync(() -> powerUpdated(on, artMode, generation), scheduler)
-                .exceptionally(e -> {
-                    logger.debug("{}: Power update failed: {}", host, e.getMessage());
-                    return null;
-                });
+        int update = powerUpdateCount.incrementAndGet();
+        queuePowerUpdate(() -> powerUpdated(on, artMode, generation, update, true), scheduler);
+    }
+
+    private synchronized void queuePowerUpdate(Runnable update, ScheduledExecutorService scheduler) {
+        powerUpdate = powerUpdate.thenRunAsync(update, scheduler).exceptionally(e -> {
+            logger.debug("{}: Power update failed: {}", host, e.getMessage());
+            return null;
+        });
+    }
+
+    private synchronized void schedulePowerRecheck(boolean on, boolean artMode, int generation, int update) {
+        ScheduledExecutorService scheduler = getScheduler();
+        if (scheduler == null || generation != powerGeneration.get() || update != powerUpdateCount.get()) {
+            return;
+        }
+        powerRecheck = scheduler.schedule(() -> queuePowerUpdate(() -> {
+            if (update != powerUpdateCount.get()) {
+                logger.debug("{}: Newer power update received, dropping recheck", host);
+                return;
+            }
+            powerUpdated(on, artMode, generation, update, false);
+        }, scheduler), WAKE_RECHECK_DELAY_MS, TimeUnit.MILLISECONDS);
+    }
+
+    private synchronized void cancelPowerRecheck() {
+        ScheduledFuture<?> recheck = powerRecheck;
+        if (recheck != null) {
+            recheck.cancel(false);
+            powerRecheck = null;
+        }
     }
 
     /**
@@ -622,10 +656,15 @@ public class RemoteControllerService implements SamsungTvService {
     }
 
     public void powerUpdated(boolean on, boolean artMode) {
-        powerUpdated(on, artMode, powerGeneration.get());
+        cancelPowerRecheck();
+        powerUpdated(on, artMode, powerGeneration.get(), powerUpdateCount.incrementAndGet(), false);
     }
 
-    private void powerUpdated(boolean on, boolean artMode, int generation) {
+    /**
+     * @param allowRecheck if the TV reports it is awake but the power state is not on yet, check again after
+     *            {@link #WAKE_RECHECK_DELAY_MS} instead of applying standby
+     */
+    private void powerUpdated(boolean on, boolean artMode, int generation, int update, boolean allowRecheck) {
         if (generation != powerGeneration.get()) {
             logger.debug("{}: Service stopped, dropping power update", host);
             return;
@@ -643,6 +682,12 @@ public class RemoteControllerService implements SamsungTvService {
         }
         if (!getArtMode2022()) {
             setArtModeSupported(true);
+        }
+        if (!"on".equals(powerState) && (on || artMode) && allowRecheck) {
+            logger.debug("{}: TV reports {} mode but PowerState is {}, checking again in {} ms", host,
+                    artMode ? "art" : "TV", powerState, WAKE_RECHECK_DELAY_MS);
+            schedulePowerRecheck(on, artMode, generation, update);
+            return;
         }
         if (!"on".equals(powerState)) {
             on = false;

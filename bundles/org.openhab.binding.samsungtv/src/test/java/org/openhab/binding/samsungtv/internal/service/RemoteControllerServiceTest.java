@@ -12,13 +12,16 @@
  */
 package org.openhab.binding.samsungtv.internal.service;
 
-import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
+import static org.openhab.binding.samsungtv.internal.SamsungTvBindingConstants.*;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jetty.websocket.client.WebSocketClient;
@@ -27,6 +30,7 @@ import org.junit.jupiter.api.Test;
 import org.openhab.binding.samsungtv.internal.config.SamsungTvConfiguration;
 import org.openhab.binding.samsungtv.internal.handler.SamsungTvHandler;
 import org.openhab.core.io.net.http.WebSocketFactory;
+import org.openhab.core.library.types.OnOffType;
 
 /**
  * Tests for {@link RemoteControllerService}
@@ -38,6 +42,8 @@ public class RemoteControllerServiceTest {
 
     private final SamsungTvHandler handler = mock(SamsungTvHandler.class);
     private final List<Runnable> queued = new ArrayList<>();
+    private final List<Runnable> scheduled = new ArrayList<>();
+    private final ScheduledFuture<?> scheduledFuture = mock(ScheduledFuture.class);
 
     @BeforeEach
     public void setUp() {
@@ -47,6 +53,10 @@ public class RemoteControllerServiceTest {
         when(handler.getWebSocketFactory()).thenReturn(webSocketFactory);
         ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
         doAnswer(invocation -> queued.add(invocation.getArgument(0))).when(scheduler).execute(any());
+        doAnswer(invocation -> {
+            scheduled.add(invocation.getArgument(0));
+            return scheduledFuture;
+        }).when(scheduler).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
         when(handler.getScheduler()).thenReturn(scheduler);
         when(handler.fetchPowerState()).thenReturn("on");
     }
@@ -57,7 +67,7 @@ public class RemoteControllerServiceTest {
         service.powerUpdatedAsync(true, false);
         service.stop();
         assertFalse(queued.isEmpty());
-        queued.forEach(Runnable::run);
+        runQueued();
 
         verify(handler, never()).fetchPowerState();
         verify(handler, never()).valueReceived(anyString(), any());
@@ -67,9 +77,99 @@ public class RemoteControllerServiceTest {
     public void powerUpdateIsApplied() throws Exception {
         RemoteControllerService service = new RemoteControllerService("192.168.1.10", 8002, false, handler);
         service.powerUpdatedAsync(true, false);
-        queued.forEach(Runnable::run);
+        runQueued();
 
         verify(handler).fetchPowerState();
         verify(handler, atLeastOnce()).valueReceived(anyString(), any());
+    }
+
+    @Test
+    public void artModeReportedBeforePowerStateIsRechecked() throws Exception {
+        when(handler.fetchPowerState()).thenReturn("standby", "on");
+        RemoteControllerService service = new RemoteControllerService("192.168.1.10", 8002, false, handler);
+        service.powerUpdatedAsync(false, true);
+        runQueued();
+
+        verify(handler, never()).valueReceived(eq(ART_MODE), any());
+        assertEquals(1, scheduled.size());
+
+        runScheduled();
+
+        verify(handler, times(2)).fetchPowerState();
+        verify(handler).valueReceived(ART_MODE, OnOffType.ON);
+        verify(handler).valueReceived(POWER, OnOffType.OFF);
+        assertTrue(scheduled.isEmpty());
+    }
+
+    @Test
+    public void artModeIsClearedIfStillStandbyOnRecheck() throws Exception {
+        when(handler.fetchPowerState()).thenReturn("standby");
+        RemoteControllerService service = new RemoteControllerService("192.168.1.10", 8002, false, handler);
+        service.powerUpdatedAsync(false, true);
+        runQueued();
+        runScheduled();
+
+        verify(handler, times(2)).fetchPowerState();
+        verify(handler).valueReceived(ART_MODE, OnOffType.OFF);
+        verify(handler).valueReceived(POWER, OnOffType.OFF);
+        assertTrue(scheduled.isEmpty());
+    }
+
+    @Test
+    public void standbyReportIsAppliedWithoutRecheck() throws Exception {
+        when(handler.fetchPowerState()).thenReturn("standby");
+        RemoteControllerService service = new RemoteControllerService("192.168.1.10", 8002, false, handler);
+        service.powerUpdatedAsync(false, false);
+        runQueued();
+
+        verify(handler).valueReceived(ART_MODE, OnOffType.OFF);
+        verify(handler).valueReceived(POWER, OnOffType.OFF);
+        assertTrue(scheduled.isEmpty());
+    }
+
+    @Test
+    public void newerPowerUpdateDropsRecheck() throws Exception {
+        when(handler.fetchPowerState()).thenReturn("standby");
+        RemoteControllerService service = new RemoteControllerService("192.168.1.10", 8002, false, handler);
+        service.powerUpdatedAsync(false, true);
+        runQueued();
+        service.powerUpdatedAsync(false, false);
+        runQueued();
+
+        verify(scheduledFuture).cancel(false);
+        // the recheck may already have started when the newer update arrived
+        runScheduled();
+
+        verify(handler, times(2)).fetchPowerState();
+        verify(handler, never()).valueReceived(ART_MODE, OnOffType.ON);
+    }
+
+    @Test
+    public void stopDropsRecheck() throws Exception {
+        when(handler.fetchPowerState()).thenReturn("standby", "on");
+        RemoteControllerService service = new RemoteControllerService("192.168.1.10", 8002, false, handler);
+        service.powerUpdatedAsync(false, true);
+        runQueued();
+        service.stop();
+
+        verify(scheduledFuture).cancel(false);
+        runScheduled();
+
+        verify(handler, times(1)).fetchPowerState();
+        verify(handler, never()).valueReceived(eq(ART_MODE), any());
+    }
+
+    // running a queued update can queue the next one
+    private void runQueued() {
+        while (!queued.isEmpty()) {
+            queued.remove(0).run();
+        }
+    }
+
+    private void runScheduled() {
+        while (!scheduled.isEmpty()) {
+            scheduled.remove(0).run();
+            runQueued();
+        }
     }
 }
